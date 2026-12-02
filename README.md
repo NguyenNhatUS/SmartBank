@@ -9,7 +9,7 @@ The implementation uses database transactions, pessimistic account locks, JWT ac
 | Component | Version / purpose |
 | --- | --- |
 | Java | 21 |
-| Spring Boot | 3.4.4 |
+| Spring Boot | 3.4.4 |  
 | Spring Web, Security, Data JPA, Validation, Cache, Data Redis, AOP | Versions managed by Spring Boot |
 | MySQL | 8.0 in Docker Compose |
 | Redis | 7.2 Alpine in Docker Compose |

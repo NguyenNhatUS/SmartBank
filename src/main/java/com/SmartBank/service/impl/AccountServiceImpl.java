@@ -15,6 +15,8 @@ import com.SmartBank.repository.AccountRepository;
 import com.SmartBank.repository.CustomerRepository;
 import com.SmartBank.service.AccountService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -37,6 +39,7 @@ public class AccountServiceImpl implements AccountService {
     private final AccountRepository accountRepository;
     private final AccountMapper mapper;
     private final CustomerRepository customerRepository;
+    private final CacheManager cacheManager;
 
     @Override
     @Transactional
@@ -47,7 +50,10 @@ public class AccountServiceImpl implements AccountService {
         Account account = mapper.toEntity(request, customer);
         account.setAccountNumber(generateAccountNumber());
 
-        return mapper.toResponse(accountRepository.save(account));
+        Account savedAccount = accountRepository.save(account);
+        evictAccountCreationCaches(customer);
+
+        return mapper.toResponse(savedAccount);
     }
 
     private String generateAccountNumber() {
@@ -60,7 +66,7 @@ public class AccountServiceImpl implements AccountService {
     }
 
     @Override
-    @Cacheable(value = "accounts", key = "#id")
+    @Cacheable(value = "accounts", key = "'id:' + #id")
     public AccountResponse getByID(Long id) {
         Account account = accountRepository.findById(id)
                 .orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_NOT_FOUND));
@@ -72,8 +78,11 @@ public class AccountServiceImpl implements AccountService {
     public AccountResponse freeze(Long id) {
         Account account = accountRepository.findById(id)
                 .orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_NOT_FOUND));
-        account.setStatus(AccountStatus.valueOf("FROZEN"));
-        return mapper.toResponse(accountRepository.save(account));
+        account.setStatus(AccountStatus.FROZEN);
+        Account savedAccount = accountRepository.save(account);
+        AccountResponse response = mapper.toResponse(savedAccount);
+        evictAccountMutationCaches(savedAccount);
+        return response;
     }
 
     @Override
@@ -81,8 +90,11 @@ public class AccountServiceImpl implements AccountService {
     public AccountResponse close(Long id) {
         Account account = accountRepository.findById(id)
                 .orElseThrow(() -> new AppException(ErrorCode.ACCOUNT_NOT_FOUND));
-        account.setStatus(AccountStatus.valueOf("CLOSED"));
-        return mapper.toResponse(accountRepository.save(account));
+        account.setStatus(AccountStatus.CLOSED);
+        Account savedAccount = accountRepository.save(account);
+        AccountResponse response = mapper.toResponse(savedAccount);
+        evictAccountMutationCaches(savedAccount);
+        return response;
     }
 
     @Override
@@ -110,7 +122,7 @@ public class AccountServiceImpl implements AccountService {
     }
 
     @Override
-    @Cacheable(value = "accounts")
+    @Cacheable(value = "accounts", key = "'user:' + #username")
     public List<AccountResponse> getAccountsByUsername(String username) {
         Customer customer = customerRepository.findByUsername(username)
                 .orElseThrow(() -> new AppException(ErrorCode.CUSTOMER_NOT_FOUND));
@@ -133,6 +145,46 @@ public class AccountServiceImpl implements AccountService {
         account.setStatus(AccountStatus.ACTIVE);
         account.setCustomer(customer);
 
-        return mapper.toResponse(accountRepository.save(account));
+        Account savedAccount = accountRepository.save(account);
+        evictAccountCreationCaches(customer);
+
+        return mapper.toResponse(savedAccount);
+    }
+
+    private void evictAccountCreationCaches(Customer customer) {
+        if (customer == null) {
+            return;
+        }
+        evict("customers", customer.getId());
+        evict("accounts_customers", customer.getId());
+        if (customer.getUsername() != null) {
+            evict("accounts", "user:" + customer.getUsername());
+        }
+    }
+
+    private void evictAccountMutationCaches(Account account) {
+        if (account == null) {
+            return;
+        }
+        if (account.getId() != null) {
+            evict("accounts", "id:" + account.getId());
+        }
+        Customer customer = account.getCustomer();
+        if (customer != null) {
+            evict("accounts_customers", customer.getId());
+            if (customer.getUsername() != null) {
+                evict("accounts", "user:" + customer.getUsername());
+            }
+        }
+    }
+
+    private void evict(String cacheName, Object key) {
+        if (cacheManager == null || key == null) {
+            return;
+        }
+        Cache cache = cacheManager.getCache(cacheName);
+        if (cache != null) {
+            cache.evict(key);
+        }
     }
 }

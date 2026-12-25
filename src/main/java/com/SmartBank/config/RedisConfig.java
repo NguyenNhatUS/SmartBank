@@ -48,6 +48,7 @@ public class RedisConfig {
                                 .builder(connectionFactory)
                                 .cacheDefaults(defaultConfig)
                                 .withInitialCacheConfigurations(cacheConfigs)
+                                .transactionAware()
                                 .build();
         }
 

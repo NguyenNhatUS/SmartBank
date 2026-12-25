@@ -15,6 +15,8 @@ import com.SmartBank.repository.CustomerRepository;
 import com.SmartBank.repository.EmployeeRepository;
 import com.SmartBank.service.CustomerService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.CachePut;
 import org.springframework.cache.annotation.Cacheable;
@@ -41,6 +43,7 @@ public class CustomerServiceImpl implements CustomerService {
     private final CustomerMapper customerMapper;
     private final AccountMapper accountMapper;
     private final PasswordEncoder passwordEncoder;
+    private final CacheManager cacheManager;
 
     @Override
     @Transactional
@@ -125,7 +128,36 @@ public class CustomerServiceImpl implements CustomerService {
 
         repository.save(customer);
 
+        evictCustomerAccountCaches(customer);
+
         return customerMapper.toResponse(customer);
+    }
+
+    private void evictCustomerAccountCaches(Customer customer) {
+        if (cacheManager == null || customer == null) {
+            return;
+        }
+        evict("accounts_customers", customer.getId());
+        if (customer.getUsername() != null) {
+            evict("accounts", "user:" + customer.getUsername());
+        }
+        if (customer.getAccountList() != null) {
+            for (Account account : customer.getAccountList()) {
+                if (account != null && account.getId() != null) {
+                    evict("accounts", "id:" + account.getId());
+                }
+            }
+        }
+    }
+
+    private void evict(String cacheName, Object key) {
+        if (cacheManager == null || key == null) {
+            return;
+        }
+        Cache cache = cacheManager.getCache(cacheName);
+        if (cache != null) {
+            cache.evict(key);
+        }
     }
 
     @Override

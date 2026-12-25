@@ -117,7 +117,7 @@ class CustomerPaginationJpaTest {
         @Bean AccountMapper accountMapper() { return Mappers.getMapper(AccountMapper.class); }
         @Bean PasswordEncoder passwordEncoder() { return mock(PasswordEncoder.class); }
         @Bean CacheManager cacheManager() {
-            return new ConcurrentMapCacheManager("customers", "accounts_customers");
+            return new ConcurrentMapCacheManager("accounts", "customers", "accounts_customers");
         }
     }
 }

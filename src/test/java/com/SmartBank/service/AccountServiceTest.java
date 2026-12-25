@@ -18,7 +18,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cache.CacheManager;
+import org.springframework.cache.concurrent.ConcurrentMapCacheManager;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import java.math.BigDecimal;
 import java.util.Optional;
 import static org.mockito.Mockito.*;
@@ -44,6 +47,9 @@ class AccountServiceTest {
     @Mock
     private AccountMapper mapper;
 
+    @Mock
+    private CacheManager cacheManager;
+
     @InjectMocks
     private AccountServiceImpl service;
 
@@ -52,6 +58,7 @@ class AccountServiceTest {
         customer = Customer
                 .builder()
                 .id(1L)
+                .username("nhat")
                 .fullName("Nhat")
                 .build();
 
@@ -165,6 +172,50 @@ class AccountServiceTest {
         verify(accountRepository, times(1)).save(account);
 
         verify(mapper, times(1)).toResponse(account);
+    }
+
+    @Test
+    void freezeAndCreate_shouldEvictOnlyAffectedCacheKeys() {
+        ConcurrentMapCacheManager realCacheManager = new ConcurrentMapCacheManager(
+                "accounts", "accounts_customers", "customers");
+        AccountServiceImpl serviceWithCache = new AccountServiceImpl(
+                accountRepository, mapper, customerRepository, realCacheManager);
+
+        realCacheManager.getCache("accounts").put("id:1", "cached-acc-1");
+        realCacheManager.getCache("accounts").put("id:99", "cached-acc-99");
+        realCacheManager.getCache("accounts").put("user:nhat", "cached-user-nhat");
+        realCacheManager.getCache("accounts").put("user:other", "cached-user-other");
+        realCacheManager.getCache("accounts_customers").put(1L, "cached-cust-1-accs");
+        realCacheManager.getCache("accounts_customers").put(2L, "cached-cust-2-accs");
+        realCacheManager.getCache("customers").put(1L, "cached-cust-1");
+        realCacheManager.getCache("customers").put(2L, "cached-cust-2");
+
+        when(accountRepository.findById(1L)).thenReturn(Optional.of(account));
+        when(accountRepository.save(account)).thenReturn(account);
+        when(mapper.toResponse(account)).thenReturn(response);
+
+        serviceWithCache.freeze(1L);
+
+        assertNull(realCacheManager.getCache("accounts").get("id:1"));
+        assertNull(realCacheManager.getCache("accounts").get("user:nhat"));
+        assertNull(realCacheManager.getCache("accounts_customers").get(1L));
+        assertEquals("cached-cust-1", realCacheManager.getCache("customers").get(1L).get());
+        assertEquals("cached-acc-99", realCacheManager.getCache("accounts").get("id:99").get());
+        assertEquals("cached-user-other", realCacheManager.getCache("accounts").get("user:other").get());
+
+        // Creating a new account must also evict customers cache (totalAccounts changes)
+        realCacheManager.getCache("accounts").put("user:nhat", "cached-user-nhat");
+        realCacheManager.getCache("accounts_customers").put(1L, "cached-cust-1-accs");
+        when(customerRepository.findById(1L)).thenReturn(Optional.of(customer));
+        when(mapper.toEntity(request, customer)).thenReturn(account);
+
+        serviceWithCache.create(request);
+
+        assertNull(realCacheManager.getCache("customers").get(1L));
+        assertNull(realCacheManager.getCache("accounts_customers").get(1L));
+        assertNull(realCacheManager.getCache("accounts").get("user:nhat"));
+        assertEquals("cached-cust-2", realCacheManager.getCache("customers").get(2L).get());
+        assertEquals("cached-cust-2-accs", realCacheManager.getCache("accounts_customers").get(2L).get());
     }
 
 

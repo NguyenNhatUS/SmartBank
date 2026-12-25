@@ -5,26 +5,31 @@ import com.SmartBank.dto.request.TransferRequest;
 import com.SmartBank.dto.response.TransactionResponse;
 import com.SmartBank.mapper.TransactionMapper;
 import com.SmartBank.entity.Account;
+import com.SmartBank.entity.Customer;
 import com.SmartBank.entity.enums.AccountStatus;
 import com.SmartBank.repository.AccountRepository;
 import com.SmartBank.repository.TransactionRepository;
 import com.SmartBank.exception.AppException;
+import com.SmartBank.exception.ErrorCode;
 import com.SmartBank.service.impl.TransactionServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cache.CacheManager;
+import org.springframework.cache.concurrent.ConcurrentMapCacheManager;
 import com.SmartBank.dto.response.PageResponse;
 import com.SmartBank.entity.Transaction;
-import org.springframework.data.domain.PageImpl;
 import java.math.BigDecimal;
-import org.springframework.data.domain.Pageable;
 import java.util.List;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -43,6 +48,9 @@ class TransactionServiceTest {
 
     @Mock
     private AccountRepository accountRepository;
+
+    @Mock
+    private CacheManager cacheManager;
 
     private Account sourceAccount;
     private Account targetAccount;
@@ -179,8 +187,8 @@ class TransactionServiceTest {
 
     @Test
     public void getAccountStatement_shouldReturnPageResponse_whenAccountExists() {
-        String accountNumber = "ACC123";
-        when(accountRepository.existsByAccountNumber(accountNumber)).thenReturn(true);
+        String accountNumber = "1234567890";
+        when(accountRepository.findByAccountNumber(accountNumber)).thenReturn(sourceAccount);
 
         Transaction txn = Transaction.builder()
                 .id(1L)
@@ -196,9 +204,9 @@ class TransactionServiceTest {
                 .sourceAccountNumber(accountNumber)
                 .build();
 
-        when(transactionRepository.findBySourceAccount_AccountNumberOrTargetAccount_AccountNumber(
-                eq(accountNumber), eq(accountNumber), any(Pageable.class)))
-                .thenReturn(new PageImpl<>(List.of(txn)));
+        when(transactionRepository.countStatementByAccountId(1L)).thenReturn(1L);
+        when(transactionRepository.findStatementIdsByAccountId(1L, 10, 0L)).thenReturn(List.of(1L));
+        when(transactionRepository.findAllByIdsWithAccounts(List.of(1L))).thenReturn(List.of(txn));
 
         when(mapper.toResponse(txn)).thenReturn(txnResponse);
 
@@ -213,12 +221,62 @@ class TransactionServiceTest {
     @Test
     public void getAccountStatement_shouldThrow_whenAccountNotFound() {
         String accountNumber = "NON_EXISTING";
-        when(accountRepository.existsByAccountNumber(accountNumber)).thenReturn(false);
+        when(accountRepository.findByAccountNumber(accountNumber)).thenReturn(null);
 
         assertThatThrownBy(() -> service.getAccountStatement(accountNumber, 0, 10))
                 .isInstanceOf(AppException.class)
                 .hasMessageContaining("Account not found");
 
-        verify(transactionRepository, never()).findBySourceAccount_AccountNumberOrTargetAccount_AccountNumber(any(), any(), any());
+        verifyNoInteractions(transactionRepository);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1,10", "0,0", "0,-1", "0,101"})
+    void getAccountStatement_shouldRejectInvalidPaginationBounds(int page, int size) {
+        assertThatThrownBy(() -> service.getAccountStatement("1234567890", page, size))
+                .isInstanceOfSatisfying(AppException.class,
+                        ex -> assertEquals(ErrorCode.INVALID_REQUEST, ex.getErrorCode()));
+        verifyNoInteractions(accountRepository, transactionRepository);
+    }
+
+    @Test
+    void transfer_shouldEvictOnlyAffectedAccountCaches_withoutClearingCustomersOrOtherAccounts() {
+        ConcurrentMapCacheManager realCacheManager = new ConcurrentMapCacheManager(
+                "accounts", "accounts_customers", "customers");
+        TransactionServiceImpl serviceWithCache = new TransactionServiceImpl(
+                transactionRepository, accountRepository, mapper, realCacheManager);
+
+        sourceAccount.setCustomer(Customer.builder().id(10L).username("alice").build());
+        targetAccount.setCustomer(Customer.builder().id(20L).username("bob").build());
+
+        realCacheManager.getCache("accounts").put("id:1", "alice-acc");
+        realCacheManager.getCache("accounts").put("id:2", "bob-acc");
+        realCacheManager.getCache("accounts").put("id:99", "charlie-acc");
+        realCacheManager.getCache("accounts").put("user:alice", "alice-list");
+        realCacheManager.getCache("accounts").put("user:bob", "bob-list");
+        realCacheManager.getCache("accounts").put("user:charlie", "charlie-list");
+        realCacheManager.getCache("accounts_customers").put(10L, "alice-cust-accs");
+        realCacheManager.getCache("accounts_customers").put(20L, "bob-cust-accs");
+        realCacheManager.getCache("accounts_customers").put(30L, "charlie-cust-accs");
+        realCacheManager.getCache("customers").put(10L, "alice-profile");
+
+        when(accountRepository.findByAccountNumberWithLock(transferRequest.getSourceAccountNumber())).thenReturn(sourceAccount);
+        when(accountRepository.findByAccountNumberWithLock(transferRequest.getTargetAccountNumber())).thenReturn(targetAccount);
+        when(transactionRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+        when(mapper.toResponse(any())).thenReturn(new TransactionResponse());
+
+        serviceWithCache.transfer(transferRequest);
+
+        assertNull(realCacheManager.getCache("accounts").get("id:1"));
+        assertNull(realCacheManager.getCache("accounts").get("id:2"));
+        assertNull(realCacheManager.getCache("accounts").get("user:alice"));
+        assertNull(realCacheManager.getCache("accounts").get("user:bob"));
+        assertNull(realCacheManager.getCache("accounts_customers").get(10L));
+        assertNull(realCacheManager.getCache("accounts_customers").get(20L));
+        // Unrelated entries and customer profile cache remain intact
+        assertEquals("charlie-acc", realCacheManager.getCache("accounts").get("id:99").get());
+        assertEquals("charlie-list", realCacheManager.getCache("accounts").get("user:charlie").get());
+        assertEquals("charlie-cust-accs", realCacheManager.getCache("accounts_customers").get(30L).get());
+        assertEquals("alice-profile", realCacheManager.getCache("customers").get(10L).get());
     }
 }

@@ -485,7 +485,7 @@ All three paginated routes default to `page=0&size=10`. Page indexes are zero-ba
 | --- | --- |
 | `GET /api/v1/customers` | Customers ordered by `id DESC`; page >= 0 and size 1–100. Account counts are aggregated only for that page, without loading account collections. |
 | `GET /api/v1/accounts` | Pages **customers**, then loads all accounts for those customers. Customers ordered by `id DESC`, accounts by `id ASC`. Same bounds as customer listing. |
-| `GET /api/v1/transactions/account/{accountNumber}` | Transactions where the account is source OR target, ordered by `createdAt DESC`. Unlike the other lists, no explicit maximum size or custom range validation is implemented. |
+| `GET /api/v1/transactions/account/{accountNumber}` | Transactions where the account is source or target, ordered by `createdAt DESC, id ASC`; `page >= 0` and `size` 1–100. Uses a two-step query (`UNION ALL` on `(source_account, created_at)` and `(target_account, created_at)` to select page IDs, then `JOIN FETCH` for source/target accounts) to use composite indexes and avoid N+1 loads. |
 
 Customer and account-group lists include LOCKED customers. Account groups include customers without accounts. Both lists read from the database without list caching. Invalid ranges or non-integer query parameters for these two lists return HTTP 400/code 1001. Pages beyond the end return empty content with actual totals.
 
@@ -551,16 +551,16 @@ Exceeding a limit returns 429/code 1504. Redis failures in the aspect propagate 
 
 ### Caching
 
-[RedisConfig](src/main/java/com/SmartBank/config/RedisConfig.java) defines JSON serialization, disables caching null values, and sets these TTLs in Java:
+[RedisConfig](src/main/java/com/SmartBank/config/RedisConfig.java) defines JSON serialization, disables caching null values, enables transaction-aware cache synchronization (`.transactionAware()`), and sets these TTLs in Java:
 
 | Cache | Contents | TTL |
 | --- | --- | --- |
-| `accounts` | Detail by account id; personal account list by username | 5 minutes |
+| `accounts` | Detail by prefixed key `id:<accountId>`; personal account list by `user:<username>` | 5 minutes |
 | `customers` | Customer detail by id | 30 minutes |
 | `accounts_customers` | Account list by customer id | 10 minutes |
 | Default | Other cache names | 10 minutes |
 
-Changing `CACHE_TTL` alone does not override this custom CacheManager. Customer updates use CachePut; soft deletion evicts customer detail. Successful money operations evict all entries in the three caches. Account creation/freeze/close currently do not evict related caches, so subsequent reads can be stale until eviction or expiry.
+Changing `CACHE_TTL` alone does not override this custom CacheManager. Customer updates use CachePut and evict affected account caches; soft deletion evicts customer detail. Account creation/freeze/close and money operations evict only the affected keys (`id:<accountId>`, `user:<username>`, and owner's `accounts_customers`, plus `customers` on account creation) after transaction commit instead of clearing entire cache regions.
 
 ## Error responses
 
@@ -677,10 +677,9 @@ These are implementation limits, not implemented features or claims of productio
 - Refresh rotation has no transaction/row lock covering the full flow, so concurrent refreshes are not guaranteed to consume a token once. There is no token-family revocation or scheduled token cleanup.
 - Username checks across Customer and Employee are application-level checks, not a shared database uniqueness constraint. Ambiguous identities are denied if a race creates duplicates.
 - Logout spans Redis and MySQL without a distributed transaction; partial completion is possible.
-- Cache invalidation is incomplete for account creation/status changes and profile fields copied into account responses.
 - Freeze/close have no zero-balance or transition checks and do not share the money-operation locking path.
 - Amount DTOs do not enforce fractional digit limits; transfers have no explicit maximum amount or separate balance-overflow guard.
-- Statements have no explicit maximum page size. Personal account lists are unpaginated, and account-group pagination returns every account for each selected customer.
+- Personal account lists are unpaginated, and account-group pagination returns every account for each selected customer.
 - Registration does not precheck email uniqueness; profile update does not precheck email/phone uniqueness. Database constraint failures can become generic 500 responses. Update DTOs require credentials that the service ignores.
 - Schema management defaults to Hibernate `ddl-auto=update`; there are no versioned migrations, automatic admin bootstrap, or CI pipeline in this repository.
 - The suite does not establish behavior under concurrent real MySQL transfers, real Redis rate limiting/TTL, or a complete deployed end-to-end flow.

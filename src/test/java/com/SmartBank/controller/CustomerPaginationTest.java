@@ -17,6 +17,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mapstruct.factory.Mappers;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cache.support.NoOpCacheManager;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
@@ -40,7 +41,8 @@ class CustomerPaginationTest {
     @BeforeEach
     void setUp() {
         CustomerServiceImpl service = new CustomerServiceImpl(repository, mock(EmployeeRepository.class),
-                Mappers.getMapper(CustomerMapper.class), mock(AccountMapper.class), mock(PasswordEncoder.class));
+                Mappers.getMapper(CustomerMapper.class), mock(AccountMapper.class), mock(PasswordEncoder.class),
+                new NoOpCacheManager());
         mvc = MockMvcBuilders.standaloneSetup(new CustomerController(service))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
     }

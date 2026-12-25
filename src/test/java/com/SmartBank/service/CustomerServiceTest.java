@@ -17,8 +17,12 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cache.CacheManager;
+import org.springframework.cache.concurrent.ConcurrentMapCacheManager;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import com.SmartBank.entity.Account;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -37,6 +41,9 @@ class CustomerServiceTest {
 
     @Mock
     private PasswordEncoder passwordEncoder;
+
+    @Mock
+    private CacheManager cacheManager;
 
     @InjectMocks
     private CustomerServiceImpl service;
@@ -116,7 +123,7 @@ class CustomerServiceTest {
     void create_shouldPersistEnabledCustomer_usingGeneratedMapper() {
         CustomerServiceImpl serviceWithRealMapper = new CustomerServiceImpl(
                 customerRepository, employeeRepository, Mappers.getMapper(CustomerMapper.class),
-                mock(AccountMapper.class), passwordEncoder);
+                mock(AccountMapper.class), passwordEncoder, cacheManager);
         when(passwordEncoder.encode(request.getPassword())).thenReturn("encoded_password");
         when(customerRepository.save(any(Customer.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -195,6 +202,36 @@ class CustomerServiceTest {
 
         verify(customerRepository, times(1)).save(customer);
 
+    }
+
+    @Test
+    void update_shouldEvictAffectedAccountCaches_withoutClearingUnrelatedEntries() {
+        ConcurrentMapCacheManager realCacheManager = new ConcurrentMapCacheManager(
+                "accounts", "accounts_customers", "customers");
+        CustomerServiceImpl serviceWithCache = new CustomerServiceImpl(
+                customerRepository, employeeRepository, customerMapper, mock(AccountMapper.class),
+                passwordEncoder, realCacheManager);
+
+        Account ownedAccount = Account.builder().id(10L).accountNumber("1000000010").build();
+        customer.setAccountList(List.of(ownedAccount));
+        realCacheManager.getCache("accounts").put("id:10", "stale-detail");
+        realCacheManager.getCache("accounts").put("id:99", "other-detail");
+        realCacheManager.getCache("accounts").put("user:nva", "stale-list");
+        realCacheManager.getCache("accounts").put("user:other", "other-list");
+        realCacheManager.getCache("accounts_customers").put(1L, "stale-customer-accounts");
+        realCacheManager.getCache("accounts_customers").put(2L, "other-customer-accounts");
+
+        when(customerRepository.findById(1L)).thenReturn(Optional.of(customer));
+        when(customerMapper.toResponse(customer)).thenReturn(response);
+
+        serviceWithCache.update(1L, request);
+
+        assertEquals(null, realCacheManager.getCache("accounts").get("id:10"));
+        assertEquals(null, realCacheManager.getCache("accounts").get("user:nva"));
+        assertEquals(null, realCacheManager.getCache("accounts_customers").get(1L));
+        assertEquals("other-detail", realCacheManager.getCache("accounts").get("id:99").get());
+        assertEquals("other-list", realCacheManager.getCache("accounts").get("user:other").get());
+        assertEquals("other-customer-accounts", realCacheManager.getCache("accounts_customers").get(2L).get());
     }
 
 

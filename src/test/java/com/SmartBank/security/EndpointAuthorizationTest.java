@@ -18,6 +18,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.cache.CacheManager;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.MediaType;
@@ -57,6 +58,7 @@ class EndpointAuthorizationTest {
     @MockBean AccountService accountService;
     @MockBean CustomerService customerService;
     @MockBean TransactionMapper transactionMapper;
+    @MockBean CacheManager cacheManager;
 
     @ParameterizedTest
     @CsvSource({"CUSTOMER,alice,200", "CUSTOMER,bob,403", "EMPLOYEE,bob,200", "ADMIN,bob,200"})
@@ -74,9 +76,7 @@ class EndpointAuthorizationTest {
     void statementAllowsStaffOrCustomerOwner(String role, String owner, int status) throws Exception {
         String bearer = bearer("alice", role);
         when(accounts.findByAccountNumber("100")).thenReturn(account(owner, "100", 1L));
-        when(accounts.existsByAccountNumber("100")).thenReturn(true);
-        when(transactions.findBySourceAccount_AccountNumberOrTargetAccount_AccountNumber(eq("100"), eq("100"), any()))
-                .thenReturn(org.springframework.data.domain.Page.empty());
+        when(transactions.countStatementByAccountId(1L)).thenReturn(0L);
         mvc.perform(get("/api/v1/transactions/account/100").header("Authorization", bearer))
                 .andExpect(status().is(status));
         if (status == 403) verifyNoInteractions(transactions);

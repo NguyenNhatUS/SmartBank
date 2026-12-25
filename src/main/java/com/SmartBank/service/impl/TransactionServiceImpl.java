@@ -5,6 +5,7 @@ import com.SmartBank.dto.request.TransferRequest;
 import com.SmartBank.dto.response.PageResponse;
 import com.SmartBank.dto.response.TransactionResponse;
 import com.SmartBank.entity.Account;
+import com.SmartBank.entity.Customer;
 import com.SmartBank.entity.Transaction;
 import com.SmartBank.entity.enums.AccountStatus;
 import com.SmartBank.entity.enums.TransactionType;
@@ -16,28 +17,33 @@ import com.SmartBank.repository.TransactionRepository;
 import com.SmartBank.service.TransactionService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
-import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
-import org.springframework.data.domain.Sort;
-import org.springframework.stereotype.Service;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
 import java.math.BigDecimal;
+import java.util.List;
 
 
 @Service
 @RequiredArgsConstructor
 public class TransactionServiceImpl implements TransactionService {
 
+    private static final int MAX_PAGE_SIZE = 100;
+
     private final TransactionRepository transactionRepository;
     private final AccountRepository accountRepository;
     private final TransactionMapper mapper;
+    private final CacheManager cacheManager;
 
     @Override
     @Transactional
-    @CacheEvict(value = {"accounts", "accounts_customers", "customers"}, allEntries = true)
     @PreAuthorize("hasAnyRole('ADMIN', 'EMPLOYEE') or @accountSecurity.isOwnerByAccountNumber(#request.accountNumber, authentication)")
     public TransactionResponse deposit(@Valid DepositWithDrawRequest request) {
         if (request.getAccountNumber() == null) {
@@ -65,7 +71,10 @@ public class TransactionServiceImpl implements TransactionService {
                 .targetAccount(null)
                 .build();
 
-        return mapper.toResponse(transactionRepository.save(transaction));
+        Transaction savedTransaction = transactionRepository.save(transaction);
+        evictAccountCaches(account);
+
+        return mapper.toResponse(savedTransaction);
     }
 
     private String generateTransactionCode() {
@@ -74,7 +83,6 @@ public class TransactionServiceImpl implements TransactionService {
 
     @Override
     @Transactional
-    @CacheEvict(value = {"accounts", "accounts_customers", "customers"}, allEntries = true)
     @PreAuthorize("hasAnyRole('ADMIN', 'EMPLOYEE') or @accountSecurity.isOwnerByAccountNumber(#request.accountNumber, authentication)")
     public TransactionResponse withdraw(@Valid DepositWithDrawRequest request) {
         if (request.getAccountNumber() == null) {
@@ -106,12 +114,14 @@ public class TransactionServiceImpl implements TransactionService {
                 .targetAccount(null)
                 .build();
 
-        return mapper.toResponse(transactionRepository.save(transaction));
+        Transaction savedTransaction = transactionRepository.save(transaction);
+        evictAccountCaches(account);
+
+        return mapper.toResponse(savedTransaction);
     }
 
     @Override
     @Transactional
-    @CacheEvict(value = {"accounts", "accounts_customers", "customers"}, allEntries = true)
     @PreAuthorize("hasAnyRole('ADMIN', 'EMPLOYEE') or @accountSecurity.isOwnerByAccountNumber(#request.sourceAccountNumber, authentication)")
     public TransactionResponse transfer(@Valid TransferRequest request) {
         if (request.getSourceAccountNumber() == null || request.getTargetAccountNumber() == null) {
@@ -161,21 +171,67 @@ public class TransactionServiceImpl implements TransactionService {
                 .targetAccount(target)
                 .build();
 
-        return mapper.toResponse(transactionRepository.save(transaction));
+        Transaction savedTransaction = transactionRepository.save(transaction);
+        evictAccountCaches(source);
+        evictAccountCaches(target);
+
+        return mapper.toResponse(savedTransaction);
     }
 
     @Override
     @Transactional(readOnly = true)
     public PageResponse<TransactionResponse> getAccountStatement(String accountNumber, int page, int size) {
-        if (accountNumber == null || !accountRepository.existsByAccountNumber(accountNumber)) {
+        if (page < 0 || size < 1 || size > MAX_PAGE_SIZE) {
+            throw new AppException(ErrorCode.INVALID_REQUEST);
+        }
+
+        Account account = accountNumber == null ? null : accountRepository.findByAccountNumber(accountNumber);
+        if (account == null) {
             throw new AppException(ErrorCode.ACCOUNT_NOT_FOUND);
         }
 
-        Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
-        Page<Transaction> transactionPage = transactionRepository
-                .findBySourceAccount_AccountNumberOrTargetAccount_AccountNumber(accountNumber, accountNumber, pageable);
+        Pageable pageable = PageRequest.of(page, size);
+        long totalElements = transactionRepository.countStatementByAccountId(account.getId());
+        long offset = (long) page * size;
 
-        Page<TransactionResponse> responsePage = transactionPage.map(mapper::toResponse);
+        List<TransactionResponse> content;
+        if (totalElements == 0 || offset >= totalElements) {
+            content = List.of();
+        } else {
+            List<Long> statementIds = transactionRepository.findStatementIdsByAccountId(account.getId(), size, offset);
+            content = statementIds.isEmpty() ? List.of()
+                    : transactionRepository.findAllByIdsWithAccounts(statementIds).stream()
+                            .map(mapper::toResponse)
+                            .toList();
+        }
+
+        Page<TransactionResponse> responsePage = new PageImpl<>(content, pageable, totalElements);
         return PageResponse.from(responsePage);
+    }
+
+    private void evictAccountCaches(Account account) {
+        if (cacheManager == null || account == null) {
+            return;
+        }
+        if (account.getId() != null) {
+            evict("accounts", "id:" + account.getId());
+        }
+        Customer customer = account.getCustomer();
+        if (customer != null) {
+            evict("accounts_customers", customer.getId());
+            if (customer.getUsername() != null) {
+                evict("accounts", "user:" + customer.getUsername());
+            }
+        }
+    }
+
+    private void evict(String cacheName, Object key) {
+        if (cacheManager == null || key == null) {
+            return;
+        }
+        Cache cache = cacheManager.getCache(cacheName);
+        if (cache != null) {
+            cache.evict(key);
+        }
     }
 }

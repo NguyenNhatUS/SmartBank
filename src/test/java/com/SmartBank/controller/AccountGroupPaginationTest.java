@@ -15,6 +15,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mapstruct.factory.Mappers;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cache.support.NoOpCacheManager;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
@@ -37,7 +38,8 @@ class AccountGroupPaginationTest {
 
     @BeforeEach
     void setUp() {
-        var service = new AccountServiceImpl(accounts, Mappers.getMapper(AccountMapper.class), customers);
+        var service = new AccountServiceImpl(accounts, Mappers.getMapper(AccountMapper.class), customers,
+                new NoOpCacheManager());
         mvc = MockMvcBuilders.standaloneSetup(new AccountController(service))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
